@@ -18,11 +18,11 @@ PACKAGES = (
     "core", "platform", "std", "rich", "serialize", "json", "binary", "log",
     "profile", "ehir-core", "ehir", "ehir-llvm-backend", "toml",
     "llvm", "argparse", "secret-store",
-    "network", "ipc", "asyncio", "ehir-interpret", "ehir-dbg", "web", "http_server",
+    "network", "http", "ipc", "asyncio", "ehir-interpret", "ehir-dbg", "web", "http_server",
 )
 EHIR_TOOLS = frozenset(("ehir-interpret", "ehir-dbg"))
 BYTECODE_PACKAGES = frozenset(("ehir", "ehir-core", "ehir-llvm-backend")) | EHIR_TOOLS
-IN_TREE_PACKAGES = frozenset(("network", "ipc", "asyncio", "web", "http_server")) | EHIR_TOOLS
+IN_TREE_PACKAGES = frozenset(("network", "http", "ipc", "asyncio", "web", "http_server")) | EHIR_TOOLS
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -135,7 +135,7 @@ def sdk_manifest(root: Path, ref: str = "HEAD", verify_checkout: bool = False,
     if tuple(map(int, version.split("."))) < (0, 1, 18):
         packages = tuple(folder for folder in packages if folder not in EHIR_TOOLS)
     packages = tuple(folder for folder in packages
-                     if folder not in ("web", "http_server")
+                     if folder not in ("http", "web", "http_server")
                      or git(root, "ls-tree", "--name-only", ref, "--", f"packages/{folder}"))
     rows = []
     for folder in packages:

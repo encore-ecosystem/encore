@@ -3957,6 +3957,11 @@ fn append_match_scope_exits(ctx: mut TranslatorContext, builder: LoweringBuilder
 
 fn ctx_type_needs_ownership(ctx: mut TranslatorContext, typ: str) -> bool {
     let value = canonical_type(typ)
+    // A pointer borrows its pointee, including tuple/dyn payloads. Test its
+    // representation before recognizing managed aggregate name prefixes.
+    if ends_with(value, "*") {
+        ret false
+    }
     if value == "str" {
         ret true
     }
@@ -3969,7 +3974,7 @@ fn ctx_type_needs_ownership(ctx: mut TranslatorContext, typ: str) -> bool {
     if ends_with(value, "<H>") || ends_with(value, "<S>") || ends_with(value, "&") {
         ret true
     }
-    if starts_with(value, "mut ") || ends_with(value, "*") {
+    if starts_with(value, "mut ") {
         ret false
     }
     if starts_with(value, "__array_") {
@@ -13009,12 +13014,16 @@ fn lower_vec_literal_expr(ctx: mut TranslatorContext, vec_expr: ArrayLiteralExpr
     let initial = prefix + "_vec_initial_" + Debug::fmt(idx)
     let storage = prefix + "_vec_storage_" + Debug::fmt(idx)
     let out_name = prefix + "_vec_" + Debug::fmt(idx)
-    code = code.call((initial),(vec_type), "Vec::new[" +(item_type) + "]", Vec[Operand]::new(), false)
+    // Implicit Vec calls need the same reflective specialization as explicit
+    // calls, including nested vectors containing module-qualified types.
+    let constructor = context_method_target(ctx, vec_type, "new")
+    let push = context_method_target(ctx, vec_type, "push")
+    code = code.call((initial),(vec_type), constructor, Vec[Operand]::new(), false)
     code = code.stack_alloc((storage),(vec_type) + "*",(vec_type))
     code = store_transferred_value(ctx, code, initial, vec_type, storage)
     let mut push_index = 0_usize
     for value in values {
-        code = code.call((prefix) + "_vec_push_" +(Debug::fmt(idx)) + "_" +(Debug::fmt(push_index)), "()", "Vec::push[" +(item_type) + "]", vec![reference((storage)), reference((value))], false)
+        code = code.call((prefix) + "_vec_push_" +(Debug::fmt(idx)) + "_" +(Debug::fmt(push_index)), "()", push, vec![reference((storage)), reference((value))], false)
         push_index = push_index + 1_usize
     }
     code = code.load((out_name),(vec_type), reference((storage)))
@@ -19476,4 +19485,21 @@ fn generator_type_contains_stack(ctx: mut TranslatorContext, typ: str, seen: Vec
         }
     }
     ret false
+}
+
+#attr(test)
+fn translator_ownership_raw_tuple_pointer_contract() -> bool {
+    let mut ctx = collect_context_with_abi(Vec[Statement]::new(), Vec[TranslationModule]::new(),
+        host_target(), Vec[str]::new(), false,)
+    let mut correct = true
+    for pointer in vec!["__tuple_2[str,str]*", "dyn Sample*", "Widget*"] {
+        if ctx_type_needs_ownership(ctx, pointer) {
+            correct = false
+        }
+    }
+    correct = correct && ctx_type_needs_ownership(ctx, "__tuple_2[str,str]") &&
+    ctx_type_needs_ownership(ctx, "dyn Sample") && ctx_type_needs_ownership(ctx, "str") &&
+    ctx_type_needs_ownership(ctx, "mut Widget<H>")
+    free_translation_indexes(ctx)
+    ret correct
 }
