@@ -1,0 +1,187 @@
+//! Text HTTP requests using the browser Fetch API.
+
+import core::dict::Dict
+import core::future::{Context, Future, Poll}
+import core::option::Option
+import core::panic::panic
+import core::result::Result
+import core::vec::Vec
+
+extern fn encore_web_fetch_prepare(id: u32, method: str, url: str, body: str, has_body: u32, owner: usize) ->()
+extern fn encore_web_fetch_header(id: u32, name: str, value: str) ->()
+extern fn encore_web_fetch_start(id: u32) ->()
+extern fn encore_web_fetch_abort(id: u32) ->()
+extern fn encore_web_fetch_status(id: u32) -> u32
+extern fn encore_web_fetch_body(id: u32) -> str
+extern fn encore_web_fetch_ready(id: u32) -> u32
+
+struct Header {
+    name: str
+    value: str
+}
+
+pub struct Request {
+    method: str
+    url: str
+    headers: Vec[Header]
+    body: Option[str]
+}
+
+impl for Request {
+    pub fn new(method: str, url: str) -> Self {
+        ret Self { method, url, Vec[Header]::new(), Option[str]::None }
+    }
+
+    pub fn get(url: str) -> Self {
+        ret Self::new("GET", url)
+    }
+
+    pub fn post(url: str, body: str) -> Self {
+        ret Self::new("POST", url).with_body(body)
+    }
+
+    pub fn with_header(self: mut Self, name: str, value: str) -> Self {
+        self.headers.push(Header { name, value })
+        ret self
+    }
+
+    pub fn with_body(self: Self, body: str) -> Self {
+        ret Self { self.method, self.url, self.headers, Option::Some(body) }
+    }
+}
+
+pub struct Response {
+    status: u32
+    body: str
+}
+
+impl for Response {
+    pub fn is_ok(self: Self) -> bool {
+        ret self.status >= 200_u32 && self.status < 300_u32
+    }
+}
+
+pub struct FetchError {
+    message: str
+}
+
+pub trait FetchHandler {
+    fn handle(self: Self, response: Result[Response, FetchError]) ->()
+}
+
+pub struct FetchTask {
+    id: u32
+}
+
+pub struct FetchFuture {
+    request: Option[Request]
+    id: u32
+}
+
+struct PendingRequests {
+    next_id: u32
+    handlers: Dict[u32, dyn FetchHandler]
+}
+
+static PENDING: PendingRequests<H> = PendingRequests<H>{ 1_u32, Dict[u32, dyn FetchHandler]::new() }
+
+/// Starts a request and calls the handler asynchronously with its result.
+/// HTTP errors such as 404 are delivered as a Response with that status.
+pub fn fetch(request: Request, handler: dyn FetchHandler) -> FetchTask {
+    let id = start_request(request, 0_usize)
+    let mut pending = PENDING
+    let _previous = pending.handlers.insert(id, handler)
+    ret FetchTask { id }
+}
+
+/// Returns a lazy browser request to await inside a browser task.
+pub fn fetch_async(request: Request) -> FetchFuture {
+    ret FetchFuture { Option[Request]::Some(request), 0_u32 }
+}
+
+fn start_request(request: Request, owner: usize) -> u32 {
+    let mut pending = PENDING
+    let id = pending.next_id
+    if id == 0xffffffff_u32 {
+        panic("web fetch identifier limit reached")
+    }
+    pending.next_id = id + 1_u32
+    unsafe {
+        match request.body {
+            Option::Some(body) => {
+                encore_web_fetch_prepare(id, request.method, request.url, body, 1_u32, owner)
+            }
+            Option::None => {
+                encore_web_fetch_prepare(id, request.method, request.url, "", 0_u32, owner)
+            }
+        }
+        for header in request.headers {
+            encore_web_fetch_header(id, header.name, header.value)
+        }
+        encore_web_fetch_start(id)
+    }
+    ret id
+}
+
+impl for FetchTask {
+    /// Cancels the request and releases its handler without calling it.
+    pub fn cancel(self: Self) ->() {
+        let mut pending = PENDING
+        let _handler = pending.handlers.remove(self.id)
+        unsafe {
+            encore_web_fetch_abort(self.id)
+        }
+    }
+}
+
+pub fn complete_fetch(id: u32) ->() {
+    let mut pending = PENDING
+    match pending.handlers.remove(id) {
+        Option::Some(handler) => {
+            handler.handle(read_result(id))
+        }
+        Option::None => {
+        }
+    }
+}
+
+fn read_result(id: u32) -> Result[Response, FetchError] {
+    let status = unsafe {
+        encore_web_fetch_status(id)
+    }
+    let body = unsafe {
+        encore_web_fetch_body(id)
+    }
+    ret if status == 0_u32 {
+        Result[Response, FetchError]::Err(FetchError { body })
+    } else {
+        Result[Response, FetchError]::Ok(Response { status, body })
+    }
+}
+
+impl Future[Result[Response, FetchError]] for FetchFuture {
+    fn poll(self: Self, context: Context) -> Poll[Self, Result[Response, FetchError]] {
+        match self.request {
+            Option::Some(request) => {
+                let id = start_request(request, context.waker.raw_token())
+                ret Poll::Pending(FetchFuture { Option[Request]::None, id })
+            }
+            Option::None => {
+            }
+        }
+        let ready = unsafe {
+            encore_web_fetch_ready(self.id)
+        }
+        if ready == 0_u32 {
+            ret Poll::Pending(self)
+        }
+        if ready == 2_u32 {
+            ret Poll::Ready(Result[Response, FetchError]::Err(FetchError { "Request cancelled" }))
+        }
+        let result = read_result(self.id)
+        unsafe {
+            encore_web_fetch_abort(self.id)
+        }
+        ret Poll::Ready(result)
+    }
+}

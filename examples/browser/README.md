@@ -1,13 +1,20 @@
-# Encore in the browser
+# Encore in the browser and on the server
 
 With LLVM Clang, `llvm-ar` and `wasm-ld` available, run `encore build` in this
-directory. The project target is set in `encore.toml`. Serve the resulting
-site over HTTP.
+directory. The target in `encore.toml` builds the frontend to WebAssembly.
+Then build and run the native Encore server:
 
 ```sh
-python3 -m http.server 8000 --directory target/wasm32-unknown-unknown/dev/site
+encore build
+cd server
+encore run
 ```
 
-Open [localhost:8000](http://localhost:8000). The counter, form and event
-handlers are written in Encore. Deploy the generated `site/` directory to a
-static host.
+Open [localhost:8000](http://localhost:8000). The server serves `site/` and
+handles `POST /api/greeting` with the `sys@http_server` router. Both sides
+use the message types in `shared/` and `sys@json`. The browser uses
+`await fetch_async(request)` to send the name and display the reply.
+Editing or removing the form cancels its pending task.
+
+The server accepts a site directory and port as positional arguments after
+`encore run --`. Its default address is loopback port 8000.

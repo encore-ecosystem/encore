@@ -1,0 +1,359 @@
+//! A bounded HTTP/1.x server with method and path routing.
+
+import core::num::parse
+import core::option::Option
+import core::panic::panic
+import core::result::Result
+import core::vec::Vec
+
+import std::http::codec::trim
+
+import network::{ErrorKind, ListenOptions, Listener, NetworkError, Stream}
+
+struct Header {
+    name: str
+    value: str
+}
+
+pub struct Request {
+    method: str
+    path: str
+    query: str
+    headers: Vec[Header]
+    body: str
+}
+
+impl for Request {
+    pub fn header(self: Self, name: str) -> Option[str] {
+        for header in self.headers {
+            if header.name.eq_ignore_ascii_case(name) {
+                ret Option[str]::Some(header.value)
+            }
+        }
+        ret Option[str]::None
+    }
+}
+
+pub struct Response {
+    status: u32
+    content_type: str
+    body: str
+    headers: Vec[Header]
+}
+
+impl for Response {
+    pub fn new(status: u32, content_type: str, body: str) -> Self {
+        ret Self { status, content_type, body, Vec[Header]::new() }
+    }
+
+    pub fn text(status: u32, body: str) -> Self {
+        ret Self::new(status, "text/plain; charset=utf-8", body)
+    }
+
+    pub fn json(status: u32, body: str) -> Self {
+        ret Self::new(status, "application/json", body)
+    }
+
+    /// Adds an application header. Framing and Content-Type are managed by the server.
+    pub fn with_header(self: mut Self, name: str, value: str) -> Result[Self, str] {
+        if !valid_header_name(name) || !valid_header_value(value) ||
+        name.eq_ignore_ascii_case("Content-Length") || name.eq_ignore_ascii_case("Transfer-Encoding") ||
+        name.eq_ignore_ascii_case("Connection") || name.eq_ignore_ascii_case("Content-Type") {
+            ret Result::Err("Invalid or reserved response header")
+        }
+        self.headers.push(Header { name, value })
+        ret Result::Ok(self)
+    }
+}
+
+pub trait Handler {
+    fn handle(self: Self, request: Request) -> Response
+}
+
+struct Route {
+    method: str
+    path: str
+    handler: dyn Handler
+}
+
+pub struct Router {
+    routes: Vec[Route]
+}
+
+impl for Router {
+    pub fn new() -> Self {
+        ret Self { Vec[Route]::new() }
+    }
+
+    pub fn add(self: mut Self, method: str, path: str, handler: dyn Handler) ->() {
+        if !valid_header_name(method) || path.byte_at(0_usize) != 47_u8 || path.contains("?") {
+            panic("HTTP routes require a method token and an absolute path")
+        }
+        self.routes.push(Route { method, path, handler })
+    }
+
+    pub fn dispatch(self: Self, request: Request) -> Response {
+        let mut allow = ""
+        let mut get_route: Option[dyn Handler] = Option[dyn Handler]::None
+        for route in self.routes {
+            if route.path != request.path {
+                continue
+            }
+            if route.method == request.method {
+                ret route.handler.handle(request)
+            }
+            if route.method == "GET" && request.method == "HEAD" {
+                get_route = Option[dyn Handler]::Some(route.handler)
+            }
+            if allow != "" {
+                allow = allow + ", "
+            }
+            allow = allow + route.method
+        }
+        match get_route {
+            Option::Some(handler) => {
+                ret handler.handle(request)
+            }
+            Option::None => {
+            }
+        }
+        if allow != "" {
+            let mut response = Response::text(405_u32, "Method not allowed")
+            response.headers.push(Header { "Allow", allow })
+            ret response
+        }
+        ret Response::text(404_u32, "Not found")
+    }
+}
+
+pub struct ServerOptions {
+    timeout_ms: usize
+    max_header_bytes: usize
+    max_body_bytes: usize
+}
+
+impl for ServerOptions {
+    pub fn new() -> Self {
+        ret Self { 5000_usize, 16384_usize, 1048576_usize }
+    }
+}
+
+pub struct Server {
+    listener: Listener
+    options: ServerOptions
+}
+
+impl for Server {
+    pub fn bind(host: str, port: usize, options: ServerOptions) -> Result[Self, NetworkError] {
+        let mut listen = ListenOptions::tcp(host, port)
+        listen.timeout_ms = options.timeout_ms
+        let listener = Listener::bind(listen)?
+        ret Result::Ok(Server { listener, options })
+    }
+
+    pub fn local_port(self: Self) -> usize {
+        ret self.listener.local_port()
+    }
+
+    pub fn close(self: Self) ->() {
+        self.listener.close()
+    }
+
+    /// Accepts and serves one connection.
+    pub fn serve_one(self: Self, router: Router) -> Result[(), NetworkError] {
+        let connection = self.listener.accept()?
+        with connection as stream {
+            match read_request(stream, self.options) {
+                Result::Ok(request) => {
+                    let head = request.method == "HEAD"
+                    let _written = stream.write_all(encode_response(router.dispatch(request), head))
+                }
+                Result::Err(response) => {
+                    let _written = stream.write_all(encode_response(response, false))
+                }
+            }
+        }
+        ret Result::Ok(())
+    }
+
+    pub fn run(self: Self, router: Router) -> Result[(), NetworkError] {
+        while true {
+            match self.serve_one(router) {
+                Result::Ok(_) => {
+                }
+                Result::Err(error) => {
+                    match error.kind {
+                        ErrorKind::Timeout => {
+                        }
+                        _ => {
+                            ret Result::Err(error)
+                        }
+                    }
+                }
+            }
+        }
+        ret Result::Ok(())
+    }
+}
+
+fn valid_header_name(name: str) -> bool {
+    if name == "" {
+        ret false
+    }
+    let punctuation = "!#$%&'*+-.^`_|~"
+    for index in 0_usize..name.byte_len() {
+        let byte = name.byte_at(index)
+        let letter =(byte >= 65_u8 && byte <= 90_u8) ||(byte >= 97_u8 && byte <= 122_u8)
+        if !letter && !(byte >= 48_u8 && byte <= 57_u8) &&
+        punctuation.find_byte_from(byte, 0_usize) == punctuation.byte_len() {
+            ret false
+        }
+    }
+    ret true
+}
+
+fn valid_header_value(value: str) -> bool {
+    for index in 0_usize..value.byte_len() {
+        let byte = value.byte_at(index)
+        if (byte < 32_u8 && byte != 9_u8) || byte == 127_u8 {
+            ret false
+        }
+    }
+    ret true
+}
+
+fn read_request(stream: Stream, options: ServerOptions) -> Result[Request, Response] {
+    let mut buffer = ""
+    let mut header_end = 0_usize
+    while true {
+        header_end = buffer.find_from("\r\n\r\n", 0_usize)
+        if header_end > options.max_header_bytes {
+            ret Result::Err(Response::text(431_u32, "Request headers are too large"))
+        }
+        if header_end < buffer.byte_len() {
+            break
+        }
+        let chunk = stream.read(4096_usize).unwrap_or("")
+        if chunk == "" {
+            ret Result::Err(Response::text(400_u32, "Incomplete request headers"))
+        }
+        buffer = buffer + chunk
+    }
+    let headers = buffer.slice_bytes(0_usize, header_end)
+    let line_end = headers.find_from("\r\n", 0_usize)
+    let line = headers.slice_bytes(0_usize, line_end)
+    let method_end = line.find_from(" ", 0_usize)
+    let path_end = line.find_from(" ", method_end + 1_usize)
+    if method_end == 0_usize || path_end <= method_end + 1_usize || path_end >= line.byte_len() {
+        ret Result::Err(Response::text(400_u32, "Invalid request line"))
+    }
+    let version = line.slice_bytes(path_end + 1_usize, line.byte_len() - path_end - 1_usize)
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        ret Result::Err(Response::text(505_u32, "Unsupported HTTP version"))
+    }
+    let method = line.slice_bytes(0_usize, method_end)
+    let target = line.slice_bytes(method_end + 1_usize, path_end - method_end - 1_usize)
+    if !valid_header_name(method) || target.byte_at(0_usize) != 47_u8 {
+        ret Result::Err(Response::text(400_u32, "Invalid request method or target"))
+    }
+    let query_at = target.find_from("?", 0_usize)
+    let path = target.slice_bytes(0_usize, query_at)
+    let query = if query_at == target.byte_len() {
+        ""
+    } else {
+        target.slice_bytes(query_at + 1_usize, target.byte_len() - query_at - 1_usize)
+    }
+
+    let mut fields = Vec[Header]::new()
+    let mut offset = line_end + 2_usize
+    let mut length = Option[usize]::None
+    let mut has_host = false
+    while offset < headers.byte_len() {
+        let end = headers.find_from("\r\n", offset)
+        let line = headers.slice_bytes(offset, end - offset)
+        let separator = line.find_from(":", 0_usize)
+        if separator == 0_usize || separator == line.byte_len() {
+            ret Result::Err(Response::text(400_u32, "Invalid request header"))
+        }
+        let name = line.slice_bytes(0_usize, separator)
+        let value = trim(line.slice_bytes(separator + 1_usize, line.byte_len() - separator - 1_usize))
+        if !valid_header_name(name) || !valid_header_value(value) {
+            ret Result::Err(Response::text(400_u32, "Invalid request header"))
+        }
+        if name.eq_ignore_ascii_case("Transfer-Encoding") {
+            ret Result::Err(Response::text(501_u32, "Transfer-Encoding is unsupported"))
+        }
+        if name.eq_ignore_ascii_case("Content-Length") {
+            if length.is_some() || value == "" {
+                ret Result::Err(Response::text(400_u32, "Invalid Content-Length"))
+            }
+            for index in 0_usize..value.byte_len() {
+                let digit = value.byte_at(index)
+                if digit < 48_u8 || digit > 57_u8 {
+                    ret Result::Err(Response::text(400_u32, "Invalid Content-Length"))
+                }
+            }
+            match parse[usize](value) {
+                Result::Ok(size) => {
+                    length = Option[usize]::Some(size)
+                }
+                Result::Err(_) => {
+                    ret Result::Err(Response::text(413_u32, "Request body is too large"))
+                }
+            }
+        }
+        if name.eq_ignore_ascii_case("Host") {
+            if has_host || value == "" {
+                ret Result::Err(Response::text(400_u32, "Invalid Host header"))
+            }
+            has_host = true
+        }
+        fields.push(Header { name, value })
+        offset = end + 2_usize
+    }
+    if version == "HTTP/1.1" && !has_host {
+        ret Result::Err(Response::text(400_u32, "Host header is required"))
+    }
+    let size = length.unwrap_or(0_usize)
+    if size > options.max_body_bytes {
+        ret Result::Err(Response::text(413_u32, "Request body is too large"))
+    }
+    let body_start = header_end + 4_usize
+    let mut body = buffer.slice_bytes(body_start, buffer.byte_len() - body_start)
+    while body.byte_len() < size {
+        let remaining = size - body.byte_len()
+        let chunk = stream.read(if remaining < 4096_usize {
+                remaining
+            } else {
+                4096_usize
+            }
+        ).unwrap_or("")
+        if chunk == "" {
+            ret Result::Err(Response::text(400_u32, "Incomplete request body"))
+        }
+        body = body + chunk
+    }
+    ret Result::Ok(Request { method, path, query, fields, body.slice_bytes(0_usize, size) })
+}
+
+fn encode_response(response: Response, head: bool) -> str {
+    let response = if response.status < 200_u32 || response.status > 599_u32 ||
+    !valid_header_value(response.content_type) {
+        Response::text(500_u32, "Invalid response")
+    } else {
+        response
+    }
+    let mut raw = f"HTTP/1.1 {response.status} \r\nConnection: close\r\n"
+    for header in response.headers {
+        raw = raw + f"{header.name}: {header.value}\r\n"
+    }
+    if response.status == 204_u32 || response.status == 304_u32 {
+        ret raw + "\r\n"
+    }
+    raw = raw + f"Content-Type: {response.content_type}\r\nContent-Length: {response.body.byte_len()}\r\n"
+    ret raw + "\r\n" + if head {
+        ""
+    } else {
+        response.body
+    }
+}

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { cpSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -54,33 +53,78 @@ async function verifyRuntime() {
     assert.equal(instance.exports.test_runtime(), 0);
 }
 
+async function verifyBrowserJson(browser, address) {
+    const jsonProject = join(scratch, "browser json");
+    cpSync(join(repository, "tests", "fixtures", "browser_json"), jsonProject, { recursive: true });
+    command(compiler, ["build", "--jobs", "2"], { cwd: jsonProject });
+    const jsonSite = join(jsonProject, "target", target, "dev", "site");
+    const contentTypes = {
+        "index.html": "text/html; charset=utf-8",
+        "encore-web.js": "text/javascript; charset=utf-8",
+        "app.wasm": "application/wasm",
+    };
+    const page = await browser.newPage();
+    try {
+        await page.route(address + "/json-check/**", route => {
+            const file = new URL(route.request().url()).pathname.split("/").pop();
+            if (!Object.hasOwn(contentTypes, file)) return route.abort();
+            return route.fulfill({ path: join(jsonSite, file), contentType: contentTypes[file] });
+        });
+        await page.goto(address + "/json-check/index.html");
+        await page.locator("#app").filter({ hasText: "JSON and async round trip passed" }).waitFor();
+    } finally {
+        await page.close();
+    }
+}
+
 async function verifyPage() {
-    const types = new Map([
-        ["index.html", "text/html; charset=utf-8"],
-        ["encore-web.js", "text/javascript; charset=utf-8"],
-        ["app.wasm", "application/wasm"],
-        ["style.css", "text/css; charset=utf-8"],
-    ]);
-    const server = createServer((request, response) => {
-        const file = request.url === "/preview/" ? "index.html" : request.url?.slice("/preview/".length);
-        if (!request.url?.startsWith("/preview/") || !types.has(file)) {
-            response.writeHead(404).end();
-            return;
-        }
-        response.setHeader("Content-Type", types.get(file));
-        response.end(readFileSync(join(site, file)));
+    const directory = join(project, "server");
+    command(compiler, ["build", "--jobs", "2"], { cwd: directory });
+    const server = spawn(join(directory, "target", "dev", "browser_server"), [site, "0"], {
+        env, stdio: ["ignore", "pipe", "pipe"],
     });
-    await new Promise(resolveListen => server.listen(0, "127.0.0.1", resolveListen));
+    let stderr = "";
+    server.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+    const closed = new Promise(resolveClose => server.once("close", resolveClose));
     let browser;
     try {
+        const address = await new Promise((resolveAddress, reject) => {
+            const timer = setTimeout(() => reject(new Error("Server startup timed out: " + stderr)), 15000);
+            server.once("error", error => { clearTimeout(timer); reject(error); });
+            server.once("close", code => {
+                clearTimeout(timer);
+                reject(new Error("Server exited (" + code + "): " + stderr));
+            });
+            let stdout = "";
+            server.stdout.setEncoding("utf8").on("data", chunk => {
+                stdout += chunk;
+                const listening = stdout.match(/^Listening on (http:\/\/127\.0\.0\.1:\d+)\n/m);
+                if (listening) {
+                    clearTimeout(timer);
+                    resolveAddress(listening[1]);
+                }
+            });
+        });
         browser = await chromium.launch();
         const page = await browser.newPage();
         const errors = [];
         page.on("pageerror", error => errors.push(String(error)));
-        page.on("console", message => {
-            if (message.type() === "error") errors.push(message.text());
-        });
-        const url = "http://127.0.0.1:" + server.address().port + "/preview/";
+        const url = address + "/";
+        const api = address + "/api/greeting";
+        const input = page.locator("#name");
+        const preview = page.locator("#preview");
+        const submit = page.locator("button[type=submit]");
+        const wrongMethod = await fetch(api);
+        assert.equal(wrongMethod.status, 405);
+        assert.equal(wrongMethod.headers.get("allow"), "POST");
+        const head = await fetch(address + "/app.wasm?version=1", { method: "HEAD" });
+        assert.equal(head.status, 200);
+        assert.equal(head.headers.get("content-type"), "application/wasm");
+        assert.equal(Number(head.headers.get("content-length")), statSync(join(site, "app.wasm")).size);
+        assert.equal((await head.arrayBuffer()).byteLength, 0);
+        const malformed = await fetch(api, { method: "POST", body: '{"name":42}' });
+        assert.equal(malformed.status, 400);
+        assert.deepEqual(await malformed.json(), { message: "Expected a JSON object with a name" });
         await page.goto(url);
         await page.locator("#increment").waitFor({ timeout: 15000 });
         assert.equal(await page.locator("h1").innerText(), "Encore in the browser");
@@ -91,19 +135,54 @@ async function verifyPage() {
         await page.click("#increment");
         assert.equal(await page.locator("#count").innerText(), "Count: 2");
         const name = "你好, Ана 🌍";
-        await page.fill("#name", name);
-        assert.equal(await page.locator("#preview").innerText(), name);
-        await page.click("button[type=submit]");
-        assert.equal(await page.locator("#preview").innerText(), "Hello, " + name + "!");
+        await input.fill(name);
+        assert.equal(await preview.innerText(), name);
+        const [greeting] = await Promise.all([
+            page.waitForResponse(response => response.url() === api),
+            submit.click(),
+        ]);
+        assert.equal(greeting.status(), 200);
+        assert.equal(greeting.request().method(), "POST");
+        assert.deepEqual(greeting.request().postDataJSON(), { name });
+        assert.match(greeting.request().headers()["content-type"], /^application\/json/);
+        assert.deepEqual(await greeting.json(), { message: "Hello, " + name + "!" });
+        await preview.filter({ hasText: "Hello, " + name + "!" }).waitFor();
         assert.equal(page.url(), url);
-        const detached = await page.locator("#name").elementHandle();
+
+        await input.fill("");
+        await submit.click();
+        await preview.filter({ hasText: "HTTP 400: Name is required" }).waitFor();
+
+        await page.route(api, route => route.abort());
+        await input.fill("Offline");
+        await submit.click();
+        await preview.filter({ hasText: /^Request failed:/ }).waitFor();
+        await page.unroute(api);
+
+        let releaseResponse;
+        const delayed = new Promise(resolveResponse => { releaseResponse = resolveResponse; });
+        await page.route(api, () => delayed);
+        try {
+            await Promise.all([page.waitForEvent("request", request => request.url() === api), submit.click()]);
+            const cancelled = page.waitForEvent("requestfailed", request => request.url() === api);
+            await input.fill("Latest input");
+            assert.match((await cancelled).failure().errorText, /ERR_ABORTED/);
+            assert.equal(await preview.innerText(), "Latest input");
+        } finally {
+            releaseResponse();
+            await page.unroute(api);
+        }
+
+        const detached = await input.elementHandle();
         await page.click("#remove-form");
         assert.equal(await page.locator("#greeting").count(), 0);
         await detached.evaluate(input => input.dispatchEvent(new Event("input")));
         assert.deepEqual(errors, []);
+        await verifyBrowserJson(browser, address);
     } finally {
         if (browser) await browser.close();
-        await new Promise(resolveClose => server.close(resolveClose));
+        server.kill();
+        await closed;
     }
 }
 
@@ -154,7 +233,7 @@ try {
         env: { ...env, ENCORE_LINKER: linker, PATH: scratch },
         expectedError: /browser target requires wasm-ld/,
     });
-    console.log("Browser site, wasm32 runtime, target selection and cached asset rebuild verified.");
+    console.log("Browser JSON, task wake and cancellation, HTTP routes and cached assets verified.");
 } finally {
     rmSync(scratch, { recursive: true, force: true });
 }

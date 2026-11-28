@@ -70,10 +70,12 @@ browser runs event closures registered with `Element.on()`. Use
 `web/style.css` to style the page. The build supplies the HTML shell, the
 WebAssembly module and the JavaScript loader.
 
-Serve the `site/` directory over HTTP or place it on a static host. The
+Serve the `site/` directory over HTTP. Use `web::spawn_task` to schedule an
+async function and `await web::fetch_async(request)` to call an API.
+`sys@json` supports typed JSON on the native and browser targets. The
 [browser example](https://github.com/encore-ecosystem/encore/tree/trunk/examples/browser)
-shows form submission, Unicode input and listener cancellation. The runtime
-is single-threaded and provides the portable Encore core and browser DOM API.
+serves the generated site with the native `sys@http_server` package and sends
+JSON to its HTTP API. The browser runtime is single-threaded.
 
 ## Toolchains
 

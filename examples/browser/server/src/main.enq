@@ -1,0 +1,90 @@
+//! Serves the browser example and its typed greeting API on loopback.
+
+import core::num::parse
+import core::result::Result
+
+import std::args::process_arg
+import std::http::codec::trim
+import std::io::{eprintln, println}
+import std::os::{file_exists, read_file}
+import std::path::Path
+
+import browser_api::{GreetingRequest, GreetingResponse}
+import http_server::{Handler, Request, Response, Router, Server, ServerOptions}
+import json::{decode, encode}
+
+fn reply(status: u32, message: str) -> Response {
+    match encode[GreetingResponse](GreetingResponse { message }) {
+        Result::Ok(body) => {
+            ret Response::json(status, body)
+        }
+        Result::Err(_) => {
+            ret Response::text(500_u32, "Could not encode the response")
+        }
+    }
+}
+
+fn greet(request: Request) -> Response {
+    match decode[GreetingRequest](request.body) {
+        Result::Ok(value) => {
+            let name = trim(value.name)
+            if name == "" {
+                ret reply(400_u32, "Name is required")
+            }
+            ret reply(200_u32, f"Hello, {name}!")
+        }
+        Result::Err(_) => {
+            ret reply(400_u32, "Expected a JSON object with a name")
+        }
+    }
+}
+
+fn asset(site: Path, name: str, content_type: str) -> dyn Handler {
+    ret | _request | {
+        let file = site.join(name).as_str()
+        if file_exists(file) {
+            ret Response::new(200_u32, content_type, read_file(file))
+        }
+        ret Response::text(404_u32, "Not found")
+    }
+}
+
+fn main() -> u32 {
+    let site = Path::new(process_arg(1_usize).unwrap_or("../target/wasm32-unknown-unknown/dev/site")).resolve()
+    if !file_exists(site.join("index.html").as_str()) {
+        eprintln("Build the browser example before starting the server")
+        ret 1_u32
+    }
+    let port = match parse[usize](process_arg(2_usize).unwrap_or("8000")) {
+        Result::Ok(value) => value
+        Result::Err(_) => {
+            eprintln("Invalid port") ret 1_u32
+        }
+    }
+    let mut router = Router::new()
+    router.add("GET", "/", asset(site, "index.html", "text/html; charset=utf-8"))
+    router.add("GET", "/index.html", asset(site, "index.html", "text/html; charset=utf-8"))
+    router.add("GET", "/encore-web.js", asset(site, "encore-web.js", "text/javascript; charset=utf-8"))
+    router.add("GET", "/app.wasm", asset(site, "app.wasm", "application/wasm"))
+    router.add("GET", "/style.css", asset(site, "style.css", "text/css; charset=utf-8"))
+    let greeting: dyn Handler = | request | greet(request)
+    router.add("POST", "/api/greeting", greeting)
+
+    let server = match Server::bind("127.0.0.1", port, ServerOptions::new()) {
+        Result::Ok(value) => value
+        Result::Err(error) => {
+            eprintln(error.message) ret 1_u32
+        }
+    }
+    println(f"Listening on http://127.0.0.1:{server.local_port()}")
+    let result = server.run(router)
+    server.close()
+    match result {
+        Result::Ok(_) => {
+            ret 0_u32
+        }
+        Result::Err(error) => {
+            eprintln(error.message) ret 1_u32
+        }
+    }
+}
