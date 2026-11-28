@@ -61,6 +61,19 @@ class SdkPackagesTests(unittest.TestCase):
     def manifest(self, verify=False):
         return sdk.sdk_manifest(self.root, self.parent, verify, packages=("core",))
 
+    def test_browser_package_and_loader_export(self):
+        packages = ("core", "web")
+        self.assertEqual(sdk.sdk_manifest(self.root, self.parent, packages=packages), self.manifest())
+        self.write(self.root, "packages/web/encore.toml", b'[project]\nname="web"\nversion="0.1.0"\n')
+        loader = b"export const loader = true;\n"
+        self.write(self.root, "packages/web/browser/encore-web.js", loader)
+        self.commit(self.root)
+        manifest = sdk.sdk_manifest(self.root, packages=packages, verify_checkout=True)
+        self.assertEqual(manifest["packages"][1]["path"], "packages/web")
+        destination = self.directory / "web-sdk"
+        sdk.export_package(self.root, "HEAD", "web", destination)
+        self.assertEqual((destination / "browser/encore-web.js").read_bytes(), loader)
+
     def test_parent_archive_expands_sdk_sources_and_native_inputs(self):
         destination = self.directory / "snapshot"
         sdk.export_tree(self.root, self.parent, destination)

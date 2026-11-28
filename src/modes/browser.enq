@@ -1,0 +1,79 @@
+//! Publication of the static site produced by the browser target.
+
+import core::result::Result
+
+import std::os::{copy_file, file_exists, mkdir_all, read_file, remove_dir_all, write_file}
+import std::path::Path
+
+import refrain::project::workspace::try_sdk_package_root
+
+extern fn encore_compiler_publish_directory(source: str, destination: str) -> bool
+
+pub fn publish_browser_site(root: Path, profile: Path, binary: Path, staging: Path) -> Result[(), str] {
+    let web = match try_sdk_package_root(root, "sys@web") {
+        Ok(package) => package.join("browser")
+        Err(failure) => {
+            ret Result::Err(failure.message)
+        }
+    }
+    let next = staging.join("site")
+    if mkdir_all(next.as_str()) != 0_i32 ||
+    copy_file(binary.as_str(), next.join("app.wasm").as_str()) != 0_i32 ||
+    copy_file(web.join("encore-web.js").as_str(), next.join("encore-web.js").as_str()) != 0_i32 {
+        ret Result::Err("cannot stage WebAssembly and the sys@web loader")
+    }
+    let css = root.join("web").join("style.css")
+    let mut link = ""
+    if file_exists(css.as_str()) {
+        if copy_file(css.as_str(), next.join("style.css").as_str()) != 0_i32 {
+            ret Result::Err("cannot copy web/style.css")
+        }
+        link = "<link rel=\"stylesheet\" href=\"./style.css\">"
+    }
+    let template = read_file(web.join("index.html").as_str())
+    let marker = "<!-- encore-styles -->"
+    let offset = template.find_from(marker, 0_usize)
+    if offset >= template.len() {
+        ret Result::Err("invalid sys@web index.html template")
+    }
+    let tail = offset + marker.len()
+    let html = template.slice(0_usize, offset) + link + template.slice(tail, template.len() - tail)
+    if write_file(next.join("index.html").as_str(), html) != 0_i32 {
+        ret Result::Err("cannot stage browser index.html")
+    }
+    ret install_site(profile, next)
+}
+
+fn rename_site(source: Path, destination: Path) -> bool {
+    unsafe {
+        ret encore_compiler_publish_directory(source.as_str(), destination.as_str())
+    }
+}
+
+fn install_site(profile: Path, next: Path) -> Result[(), str] {
+    let site = profile.join("site")
+    let previous = profile.join(".encore-site-previous")
+    if file_exists(previous.as_str()) {
+        if !file_exists(site.as_str()) {
+            if !rename_site(previous, site) {
+                ret Result::Err("cannot recover the previous browser site")
+            }
+        } elif remove_dir_all(previous.as_str()) != 0_i32 {
+            ret Result::Err("cannot remove the previous browser site")
+        }
+    }
+    let replacing = file_exists(site.as_str())
+    if replacing && !rename_site(site, previous) {
+        ret Result::Err("cannot stage replacement of the browser site")
+    }
+    if !rename_site(next, site) {
+        if replacing && !rename_site(previous, site) {
+            ret Result::Err("cannot publish browser site; previous site is in .encore-site-previous")
+        }
+        ret Result::Err("cannot publish browser site")
+    }
+    if replacing {
+        let _removed = remove_dir_all(previous.as_str())
+    }
+    ret Result::Ok(())
+}

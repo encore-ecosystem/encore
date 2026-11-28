@@ -20,6 +20,7 @@ import ehirlib::core::make_module_bundle
 import json::{Json, parse, stringify}
 import rich::build_progress::BuildProgress
 
+import mod::browser::publish_browser_site
 import mod::build_archive::{UnitNativePlan, run_program_tool, stable_module_ir}
 import mod::build_artifacts::UnitReady
 import mod::build_cache::{UnitCacheLock, close_unit_cache_lock, try_unit_cache_lock}
@@ -41,7 +42,7 @@ import refrain::project::{ProjectWorkspace, WorkspaceModule, WorkspaceRefrain, l
 import refrain::project::build_graph::{decode_build_graph, encode_build_graph}
 import refrain::project::manifest::{project_build_kind, project_manifest_binary_name, project_manifest_name, project_manifest_target, project_target_toolchain, read_project_manifest}
 import refrain::project::workspace::{ResolvedPackageGraph, try_load_entry_workspace_locked, try_resolve_package_graph, try_resolve_package_graph_locked}
-import refrain::target::{TargetSpec, Toolchain, default_toolchain, host_target, parse_target, target_executable_name, target_is_host, target_is_supported, toolchain_driver_is_supported}
+import refrain::target::{TargetSpec, Toolchain, default_toolchain, host_target, parse_target, target_executable_name, target_is_browser, target_is_host, target_is_supported, toolchain_driver_is_supported}
 import refrain::target::kits::{target_kit_installed, target_kit_toolchain, target_platform_root}
 import refrain::version::compiler_release_version
 
@@ -143,15 +144,13 @@ pub fn compile_project_with_profile(root: Path, requested: str) -> u32 {
         eprintln("Error: unsupported target architecture '" + target.arch + "' in '" + target.triple + "'")
         ret 1_u32
     }
-    let emit = normalize_emit(requested_value("--emit", if target.freestanding {
-                "object"
-            } else {
-                "binary"
-            }
-            ,
-        ))
+    let emit = normalize_emit(requested_value("--emit", default_emit(target)))
     if emit == "" {
         eprintln("Error: --emit must be one of: ehir, llvm-ir, object, binary")
+        ret 1_u32
+    }
+    if target_is_browser(target) && emit == "binary" && output_kind != "executable" {
+        eprintln("Error: the browser target requires an executable project with fn main() -> u32")
         ret 1_u32
     }
     let mut toolchain = requested_toolchain(root, target)
@@ -192,7 +191,17 @@ pub fn compile_project_with_profile(root: Path, requested: str) -> u32 {
         match compile_package_binary(root, target, toolchain, profile, profile_dir, binary_path) {
             Ok(_) => {
                 progress.finish_stage("package archives and final support")
-                finish_pipeline_artifact(progress, profile, build_artifact_label(output_kind), binary_path.as_str(), pipeline_started_ms)
+                let artifact = if target_is_browser(target) {
+                    profile_dir.join("site").join("index.html")
+                } else {
+                    binary_path
+                }
+                finish_pipeline_artifact(progress, profile, if target_is_browser(target) {
+                        "Site"
+                    } else {
+                        build_artifact_label(output_kind)
+                    }
+                    , artifact.as_str(), pipeline_started_ms,)
                 ret 0
             }
             Err(error) => {
@@ -737,11 +746,27 @@ pub fn compile_package_binary(root: Path, target: TargetSpec, toolchain: Toolcha
     let _swept = sweep_project(root, false)
     let sweep_ms = perf_counter_ms() - command_started
     let workspace = BuildWorkspace::new(profile_dir, "packages")?
+    let browser = target_is_browser(target)
     let mut result = Result[(), str]::Ok(())
     let mut pipeline_finished = command_started
     let mut pipeline_report = Json::Null
     with workspace as scope {
-        result = compile_package_binary_in(root, target, toolchain, profile, profile_dir, binary, scope.directory)
+        let site_lock = if browser {
+            open_lock(profile_dir.join(".encore-site.lock"), false)
+        } else {
+            0_usize
+        }
+        if browser && site_lock == 0_usize {
+            result = Result[(), str]::Err("cannot acquire browser site lock")
+        } else {
+            result = compile_package_binary_in(root, target, toolchain, profile, profile_dir, binary, scope.directory)
+            if result.is_ok() && browser {
+                result = publish_browser_site(root, profile_dir, binary, scope.directory)
+            }
+        }
+        if site_lock != 0_usize {
+            close_lock(site_lock)
+        }
         pipeline_report = parse(read_file(scope.directory.join("encore-timings.json").as_str())).unwrap_or(Json::Null)
         match result {
             Ok(_) => {
@@ -864,6 +889,20 @@ fn compile_package_binary_in(root: Path, target: TargetSpec, toolchain: Toolchai
             ret Result[(), str]::Err(failure.message)
         }
     }
+    let wasm_linker = if target_is_browser(target) {
+        let mut has_web = false
+        for package in graph.refrains {
+            if package.source_key == "sys@web" {
+                has_web = true
+            }
+        }
+        if !has_web {
+            ret Result::Err("browser target requires sys@web in project.dependencies")
+        }
+        resolve_wasm_linker(toolchain.linker)?
+    } else {
+        ""
+    }
     profile_incremental_input("graph", pipeline_started)
     let scripts_started = perf_counter_ms()
     rich::live_progress::ProgressReporter::current().stage("Running build scripts", graph.refrains.len())
@@ -898,6 +937,9 @@ fn compile_package_binary_in(root: Path, target: TargetSpec, toolchain: Toolchai
     link_inputs.push(Json::String(binary.as_str()))
     link_inputs.push(Json::String(native.identity()?))
     link_inputs.push(Json::String(compiler_file_digest(resolve_native_program(toolchain.linker)?)))
+    if wasm_linker != "" {
+        link_inputs.push(Json::String(compiler_file_digest(wasm_linker)))
+    }
     for argument in target_tool_args(target, toolchain) {
         link_inputs.push(Json::String(argument))
     }
@@ -1049,6 +1091,12 @@ fn compile_package_binary_in(root: Path, target: TargetSpec, toolchain: Toolchai
         index += 1
     }
     let mut link_args = target_tool_args(target, toolchain)
+    if wasm_linker != "" {
+        link_args.push("--ld-path=" + wasm_linker)
+        link_args.push("-nostdlib")
+        link_args.push("-Wl,--no-entry,--export-memory,--fatal-warnings")
+        link_args.push("-Wl,--export=encore_web_start,--export=encore_web_dispatch,--export=encore_web_forget")
+    }
     // Keep libraries after objects/archives for linkers using left-to-right
     // symbol resolution. The earlier monolithic path has no archive ordering.
     for object in objects {
@@ -1085,7 +1133,7 @@ fn compile_package_binary_in(root: Path, target: TargetSpec, toolchain: Toolchai
         run_program_tool(resolve_native_program(toolchain.linker)?, link_args, staging, "link")?
     }
     if copy_file(linked.as_str(), binary.as_str()) != 0 ||
-    (output_kind == "executable" && set_executable(binary.as_str()) != 0) {
+    (output_kind == "executable" && !target_is_browser(target) && set_executable(binary.as_str()) != 0) {
         ret Result[(), str]::Err("cannot install linked binary")
     }
     if import_name != "" && copy_file(staging.join("import-library").as_str(), import_library.as_str()) != 0 {
@@ -1639,6 +1687,9 @@ fn package_native_sources(root: Path, graph: ResolvedPackageGraph, target: Targe
     }
     for package in graph.refrains {
         let candidate = package.root.join("runtime.c").resolve()
+        if target_is_browser(target) && package.source_key == "sys@web" {
+            sources.push(candidate)
+        }
         if toolchain.hosted_runtime && !target.freestanding && package.name != "core" &&
         candidate.as_str() != runtime.as_str() && candidate.as_str() != override && candidate.as_str() != platform.as_str() && file_exists(candidate.as_str()) {
             sources.push(candidate)
@@ -1695,6 +1746,24 @@ fn resolve_native_program(program: str) -> Result[str, str] {
         cursor += 1
     }
     ret Result[str, str]::Err("native tool is not on PATH: " + program)
+}
+
+fn resolve_wasm_linker(driver: str) -> Result[str, str] {
+    let clang = Path::new(resolve_native_program(driver)?)
+    let parent = clang.parent().unwrap_or(Path::new("."))
+    let suffix = host_target().executable_suffix
+    let sibling = parent.join("wasm-ld" + suffix)
+    if file_exists(sibling.as_str()) {
+        ret Result::Ok(sibling.as_str())
+    }
+    match resolve_native_program("wasm-ld") {
+        Ok(path) => {
+            ret Result::Ok(path)
+        }
+        Err(_) => {
+            ret Result::Err("browser target requires wasm-ld from LLVM LLD beside Clang or on PATH")
+        }
+    }
 }
 
 fn finish_pipeline_artifact(progress: mut BuildProgress, profile: str, kind: str, path: str,
@@ -3096,13 +3165,7 @@ fn write_llvm_artifact_text(ehir_text: str, llvm_path: Path, target: TargetSpec,
     let worker_emit = if argv(1).unwrap_or("") == "__codegen" {
         argv(8).unwrap_or("binary")
     } else {
-        normalize_emit(requested_value("--emit", if target.freestanding {
-                    "object"
-                } else {
-                    "binary"
-                }
-                ,
-            ))
+        normalize_emit(requested_value("--emit", default_emit(target)))
     }
     let modular = worker_emit == "binary"
     && !(target.os == "windows" && target.environment == "gnu")
@@ -3510,13 +3573,7 @@ fn exec_llvm_codegen_worker(ehir_path: Path, llvm_path: Path, target: TargetSpec
     args.push(native_path(fingerprint_path.as_str()))
     args.push(fingerprint)
     args.push(incremental_configuration)
-    args.push(normalize_emit(requested_value("--emit", if target.freestanding {
-                    "object"
-                } else {
-                    "binary"
-                }
-                ,
-            )))
+    args.push(normalize_emit(requested_value("--emit", default_emit(target))))
     // Unix replaces the memory-heavy frontend with the codegen worker and the
     // worker re-executes this build as its continuation. Windows has no true
     // exec: the parent waits for the worker and resumes the pipeline itself.
@@ -3551,13 +3608,7 @@ fn run_llvm_codegen_worker(ehir_path: Path, llvm_path: Path, target: TargetSpec,
     args.push(native_path(fingerprint_path.as_str()))
     args.push(fingerprint)
     args.push(incremental_configuration)
-    args.push(normalize_emit(requested_value("--emit", if target.freestanding {
-                    "object"
-                } else {
-                    "binary"
-                }
-                ,
-            )))
+    args.push(normalize_emit(requested_value("--emit", default_emit(target))))
     ret run_visible_tool(executable, args) == 0_i32
 }
 
@@ -3714,6 +3765,14 @@ pub fn run_codegen_worker() -> u32 {
     }
 }
 
+fn default_emit(target: TargetSpec) -> str {
+    ret if target.freestanding && !target_is_browser(target) {
+        "object"
+    } else {
+        "binary"
+    }
+}
+
 fn normalize_emit(value: str) -> str {
     if value == "ehir" {
         ret "ehir"
@@ -3765,6 +3824,15 @@ fn validate_toolchain(root: Path, target: TargetSpec, toolchain: Toolchain, emit
     }
     if emit == "binary" && explicit_tool_path_missing(toolchain.linker) {
         ret Option[str]::Some("target linker does not exist: " + toolchain.linker)
+    }
+    if emit == "binary" && target_is_browser(target) {
+        match resolve_wasm_linker(toolchain.linker) {
+            Err(error) => {
+                ret Option[str]::Some(error)
+            }
+            Ok(_) => {
+            }
+        }
     }
     if toolchain.sysroot != "" && !file_exists(native_path(resolve_project_path(root, toolchain.sysroot).as_str())) {
         ret Option[str]::Some("target sysroot does not exist: " + toolchain.sysroot)
@@ -3847,6 +3915,9 @@ pub fn target_profile_dir(root: Path, target: TargetSpec, profile: str) -> Path 
 fn compiler_args(root: Path, profile: str, target: TargetSpec, toolchain: Toolchain) -> Vec[str] {
     let mut args = target_tool_args(target, toolchain)
     args.push("-I" + system_core_root(root).resolve().as_str())
+    if target_is_browser(target) {
+        args.push("-DENCORE_BROWSER")
+    }
     // Clang records a compilation directory even in ThinLTO's NoDebug
     // compile units. A PID-scoped staging cwd changes module hashes, promoted
     // local symbol names and PE build IDs across otherwise identical links.
@@ -3879,7 +3950,9 @@ fn compiler_args(root: Path, profile: str, target: TargetSpec, toolchain: Toolch
     } else {
         args.push("-O3")
         args.push("-DNDEBUG")
-        args.push("-falign-loops=32")
+        if !target_is_browser(target) {
+            args.push("-falign-loops=32")
+        }
         args.push("-flto=thin")
         // Extreme artifacts can be distributed or passed between build
         // workers. Never specialize them for the producer's CPU implicitly;
@@ -3895,7 +3968,9 @@ fn compiler_args(root: Path, profile: str, target: TargetSpec, toolchain: Toolch
 fn append_profile_link_args(args: mut Vec[str], profile: str, target: TargetSpec) ->() {
     if profile == "extreme" {
         args.push("-O3")
-        args.push("-falign-loops=32")
+        if !target_is_browser(target) {
+            args.push("-falign-loops=32")
+        }
         args.push("-flto=thin")
         if target.os == "linux" {
             args.push("-Wl,--mllvm=-align-loops=32")
