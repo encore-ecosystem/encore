@@ -124,8 +124,9 @@ for reference in (' "path@packages/network",', ' "path@packages/http",'):
     source = source.replace(reference, '')
 manifest.write_text(source)
 credential_manifest = root / "packages/secret-store/encore.toml"
-source = credential_manifest.read_text().replace('build = "build.enq"\n', '').replace('dependencies = ["sys@std"]', 'dependencies = []')
-credential_manifest.write_text(source)
+if credential_manifest.is_file():
+    source = credential_manifest.read_text().replace('build = "build.enq"\n', '').replace('dependencies = ["sys@std"]', 'dependencies = []')
+    credential_manifest.write_text(source)
 PYTHON
 core_root="$source_root/packages/core"
 case "$(uname -s)" in
