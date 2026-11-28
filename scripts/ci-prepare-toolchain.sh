@@ -14,7 +14,8 @@ if [[ "$triple" == *-apple-darwin ]]; then
 fi
 if [[ "$triple" == *-linux-gnu ]]; then
   sudo apt-get update
-  sudo apt-get install -y libssl-dev lld
+  # The published 0.1.18 seed still links c-ares when building scripts.
+  sudo apt-get install -y libssl-dev libc-ares-dev lld
 fi
 if [[ "$triple" == *-w64-windows-gnu ]]; then
   version=20260616

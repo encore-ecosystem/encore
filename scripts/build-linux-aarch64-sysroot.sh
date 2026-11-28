@@ -37,7 +37,6 @@ cp -RL /usr/aarch64-linux-gnu/. "$output/"
 # LLD interprets it inside --sysroot, so preserve the canonical directory too.
 cp -RL /usr/aarch64-linux-gnu/. "$output/usr/aarch64-linux-gnu/"
 cp -RL /usr/include/openssl "$output/usr/include/"
-cp -L /usr/include/ares*.h "$output/usr/include/"
 if [[ -d /usr/include/aarch64-linux-gnu ]]; then
   mkdir -p "$output/usr/include/aarch64-linux-gnu"
   cp -RL /usr/include/aarch64-linux-gnu/. "$output/usr/include/aarch64-linux-gnu/"
