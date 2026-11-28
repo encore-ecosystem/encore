@@ -184,8 +184,14 @@ def working_tree_files(root: Path) -> list[str]:
     """Include edited and untracked inputs inside submodules for benchmarks."""
     names = os.fsdecode(git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")).split("\0")
     out = {name for name in names if name and (root / name).is_file()}
-    for path, commit in links(root, "HEAD").items():
-        child = repository_for_link(root, path, commit)
+    for entry in git(root, "ls-files", "--stage", "-z").split(b"\0"):
+        if not entry:
+            continue
+        metadata, path = entry.split(b"\t", 1)
+        mode, commit, stage = metadata.split()
+        if mode != b"160000" or stage != b"0":
+            continue
+        child = repository_for_link(root, os.fsdecode(path), commit.decode("ascii"))
         prefix = child.relative_to(root).as_posix()
         out.update(f"{prefix}/{name}" for name in working_tree_files(child))
     return sorted(out)
