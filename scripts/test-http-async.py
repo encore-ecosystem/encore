@@ -40,7 +40,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 body = {"/large": b"x" * 1000000, "/oversized": b"x" * 100,
                         "/binary": b"a\x00\xffz", "/index.html": b"secure"}.get(self.path, b"ready")
                 self.reply(body)
-        except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
+        except (ConnectionError, ssl.SSLError):
             pass
 
     def do_POST(self) -> None:

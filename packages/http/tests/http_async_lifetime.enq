@@ -6,9 +6,12 @@ import core::testing::assert
 
 import std::fs::read_dir
 import std::future::block_on
-import http::{HTTPAsyncClient, HTTPError, HTTPErrorKind, HTTPResponseFuture, HttpResponse, HttpClientConfig}
+import std::io::eprintln
 import std::os::env
 import std::sync::CancellationToken
+import std::time::{perf_counter_ms, sleep_ms}
+
+import http::{HTTPAsyncClient, HTTPError, HTTPErrorKind, HTTPResponseFuture, HttpClientConfig, HttpResponse}
 extern fn encore_sync_live_objects() -> usize
 extern fn encore_node_debug_live_count() -> usize
 struct Park {
@@ -23,13 +26,7 @@ impl Future[Option[HTTPResponseFuture]] for Park {
         }
     }
 }
-fn handoff(url: str) -> u32 {
-    let client = match HTTPAsyncClient::new() {
-        Ok(value) => value Err(_) => {
-            ret 1_u32
-        }
-    }
-    let client = client.with_config(HttpClientConfig::default().with_ca_file(env("JEV_TEST_CA").unwrap_or("")))
+fn handoff(client: HTTPAsyncClient, url: str) -> u32 {
     let pending = match block_on[Option[HTTPResponseFuture], Park](Park {
             client.get(url + "/delayed")
         }
@@ -46,6 +43,9 @@ fn handoff(url: str) -> u32 {
     if !assert(response.status() == 200_u16 && response.body() == "ready") {
         ret 4_u32
     }
+    ret 0_u32
+}
+fn cancel_pending(client: HTTPAsyncClient, url: str) -> u32 {
     let token = CancellationToken::new()
     let cancelled = match block_on[Option[HTTPResponseFuture], Park](Park {
             client.get(url + "/slow").with_token(token)
@@ -82,7 +82,14 @@ fn main() -> u32 {
     if url == "" {
         ret 0_u32
     }
-    let warmup = handoff(url)
+    let client = match HTTPAsyncClient::new() {
+        Ok(value) => value Err(_) => {
+            ret 1_u32
+        }
+    }
+    let client = client.with_config(HttpClientConfig::default().with_ca_file(env("JEV_TEST_CA").unwrap_or("")))
+    // Finish the warmup lookup before sampling the shared reactor's baseline.
+    let warmup = handoff(client, url)
     if warmup != 0_u32 {
         ret warmup
     }
@@ -94,21 +101,34 @@ fn main() -> u32 {
     }
     let threads = read_dir("/proc/self/task").len()
     let descriptors = read_dir("/proc/self/fd").len()
+    let cancelled = cancel_pending(client, url)
+    if cancelled != 0_u32 {
+        ret cancelled
+    }
     for _index in 0_usize..20_usize {
         let result = abandon(url)
         if result != 0_u32 {
             ret result
         }
     }
-    ret if assert(unsafe {
-            encore_sync_live_objects()
-        }
-        == objects && unsafe {
-            encore_node_debug_live_count()
-        }
-        == nodes && read_dir("/proc/self/task").len() == threads && read_dir("/proc/self/fd").len() == descriptors) {
-        0_u32
-    } else {
-        10_u32
+    let remaining_objects = unsafe {
+        encore_sync_live_objects()
     }
+    let remaining_nodes = unsafe {
+        encore_node_debug_live_count()
+    }
+    let remaining_threads = read_dir("/proc/self/task").len()
+    // A cancelled request drops its owners immediately. A running getaddrinfo
+    // call may still hold a temporary descriptor until the shared worker returns.
+    let deadline = perf_counter_ms() + 1000_u64
+    let mut remaining_descriptors = read_dir("/proc/self/fd").len()
+    while remaining_descriptors != descriptors && perf_counter_ms() < deadline {
+        let _slept = sleep_ms(5_u64)
+        remaining_descriptors = read_dir("/proc/self/fd").len()
+    }
+    if remaining_objects == objects && remaining_nodes == nodes && remaining_threads == threads && remaining_descriptors == descriptors {
+        ret 0_u32
+    }
+    eprintln(f"sync {objects} -> {remaining_objects}; nodes {nodes} -> {remaining_nodes}; threads {threads} -> {remaining_threads}; descriptors {descriptors} -> {remaining_descriptors}")
+    ret 10_u32
 }
