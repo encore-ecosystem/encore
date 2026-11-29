@@ -1,48 +1,40 @@
-import core::future::{Future, Poll, Context}
-import core::option::Option
+import core::future::{Context, Future, Poll}
 import core::result::Result
+
 import std::fs::read_dir
 import std::future::block_on
-import http::{HTTPAsyncClient, HttpClientConfig, HttpResponse, HTTPError, HTTPErrorKind, HTTPResponseFuture, HTTPCancellationToken}
 import std::io::println
 import std::os::env
-import std::time::perf_counter_ms
+
+import http::{HTTPAsyncClient, HTTPCancellationToken, HTTPError, HTTPErrorKind, HTTPResponseFuture, HttpClientConfig, HttpResponse}
 
 struct RaceFast {
-    slow: Option[HTTPResponseFuture]
+    slow: HTTPResponseFuture
     fast: HTTPResponseFuture
-    started: u64
 }
 
 impl Future[Result[HttpResponse, HTTPError]] for RaceFast {
     fn poll(self: Self, context: Context) -> Poll[Self, Result[HttpResponse, HTTPError]] {
-        let mut slow = self.slow
-        match slow {
-            Option::Some(request) => {
-                match request.poll(context) {
-                    Poll::Pending(next) => {
-                        slow = Option[HTTPResponseFuture]::Some(next)
-                    }
-                    Poll::Ready(_) => {
-                        slow = Option[HTTPResponseFuture]::None
+        let slow = match self.slow.poll(context) {
+            Poll::Pending(next) => next
+            Poll::Ready(result) => {
+                let error = match result {
+                    Result::Err(error) => error
+                    Result::Ok(_) => HTTPError {
+                        HTTPErrorKind::Protocol, "held request completed before its peer"
                     }
                 }
-            }
-            Option::None => {
+                ret Poll::Ready(Result::Err(error))
             }
         }
         match self.fast.poll(context) {
             Poll::Pending(next) => {
-                ret Poll::Pending(Self { slow, next, self.started })
+                ret Poll::Pending(Self {
+                        slow, next
+                    }
+                )
             }
             Poll::Ready(result) => {
-                if perf_counter_ms() - self.started > 1500_u64 {
-                    ret Poll::Ready(Result::Err(HTTPError {
-                                HTTPErrorKind::Timeout, "fast request blocked behind long polling"
-                            }
-                            ,
-                        ))
-                }
                 ret Poll::Ready(result)
             }
         }
@@ -124,7 +116,11 @@ fn main() -> u32 {
     if url == "" {
         ret 0_u32
     }
-    let warmup = match HTTPAsyncClient::new() { Result::Ok(value) => value Result::Err(_) => { ret 27_u32 } }
+    let warmup = match HTTPAsyncClient::new() {
+        Result::Ok(value) => value Result::Err(_) => {
+            ret 27_u32
+        }
+    }
     let _closed = warmup.close()
     let initial_threads = thread_count()
     let limited = match HTTPAsyncClient::with_capacity(1_usize) {
@@ -160,10 +156,13 @@ fn main() -> u32 {
             }
         }
         let race = RaceFast {
-            Option::Some(client.get(url + "/slow")), client.get(url + "/binary"), perf_counter_ms()
+            client.get(url + "/race-hold"), client.get(url + "/race-peer")
         }
         match block_on[Result[HttpResponse, HTTPError], RaceFast](race) {
-            Result::Ok(_) => {
+            Result::Ok(response) => {
+                if response.status() != 200_u16 || response.body() != "peer ready" {
+                    println(response.body()) ret 4_u32
+                }
             }
             Result::Err(error) => {
                 println(error.message) ret 4_u32

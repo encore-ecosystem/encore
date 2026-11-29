@@ -32,16 +32,32 @@ def main() -> int:
             process = subprocess.Popen(command, cwd=project, env=env, stdout=log, stderr=log, start_new_session=True)
             try:
                 deadline = time.monotonic() + 30
-                while not list((project / "target/dev").glob("packages-*")):
+                profile = project / "target/dev"
+                # The directory is visible before the compiler registers its ownership.
+                marker = next(profile.glob("packages-*/.encore-workspace.json"), None)
+                while marker is None:
                     if process.poll() is not None or time.monotonic() >= deadline:
-                        raise RuntimeError("build finished before its managed workspace could be observed")
+                        raise RuntimeError("no registered build workspace was observed")
                     time.sleep(0.01)
+                    marker = next(profile.glob("packages-*/.encore-workspace.json"), None)
                 os.killpg(process.pid, signal.SIGTERM)
                 process.wait(timeout=30)
             finally:
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
+        lease_path = profile / ".encore-leases" / (marker.parent.name + ".lock")
+        with lease_path.open("r+") as lease:
+            # Reaping the coordinator does not wait for its worker processes.
+            deadline = time.monotonic() + 30
+            while True:
+                try:
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"interrupted build still holds {lease_path}")
+                    time.sleep(0.01)
         with (root / "concurrent.log").open("w") as log:
             children = [subprocess.Popen(command, cwd=project, env=env, stdout=log, stderr=log, start_new_session=True) for _ in range(2)]
             try:
@@ -59,8 +75,9 @@ def main() -> int:
                             child.wait()
         binary = project / "target/dev/lifecycle_probe"
         subprocess.run([str(binary)], check=True, timeout=10)
-        if list((project / "target/dev").glob("packages-*")):
-            raise RuntimeError("a finished/interrupted managed workspace was not collected")
+        remaining = sorted(path.name for path in profile.glob("packages-*"))
+        if remaining:
+            raise RuntimeError(f"finished or interrupted workspaces were not collected: {remaining}")
 
         # Drive collector slices with a warm, minimal build. The larger
         # interruption fixture leaves hundreds of unrelated lowering entries.

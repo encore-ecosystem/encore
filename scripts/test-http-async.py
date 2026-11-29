@@ -7,6 +7,7 @@ import http.server
 import os
 from pathlib import Path
 import shutil
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -15,7 +16,27 @@ import time
 from contextlib import contextmanager
 
 
+class FixtureServer(http.server.ThreadingHTTPServer):
+    def __init__(self, context: ssl.SSLContext | None) -> None:
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.context = context
+        self.race_started = threading.Event()
+        self.stopping = threading.Event()
+
+    def process_request_thread(self, request: socket.socket, client_address: tuple[str, int]) -> None:
+        if self.context is not None:
+            try:
+                # Do handshakes in connection threads so accept stays available.
+                request = self.context.wrap_socket(request, server_side=True)
+            except (ConnectionError, ssl.SSLError):
+                self.shutdown_request(request)
+                return
+        super().process_request_thread(request, client_address)
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
+    server: FixtureServer
+
     def log_message(self, *_: object) -> None:
         pass
 
@@ -28,6 +49,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         try:
+            if self.path == "/race-hold":
+                self.server.race_started.set()
+                self.server.stopping.wait()
+                return
+            if self.path == "/race-peer":
+                if self.server.race_started.wait(timeout=25):
+                    self.reply(b"peer ready")
+                else:
+                    self.reply(b"held request did not start", status=503)
+                return
             if self.path in ("/slow", "/delayed"):
                 time.sleep(2 if self.path == "/slow" else 0.05)
             if self.path == "/ambiguous":
@@ -59,15 +90,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 @contextmanager
 def server(context: ssl.SSLContext | None = None):
-    instance = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    instance.daemon_threads = True
-    if context:
-        instance.socket = context.wrap_socket(instance.socket, server_side=True)
+    instance = FixtureServer(context)
     thread = threading.Thread(target=instance.serve_forever, daemon=True)
     thread.start()
     try:
         yield instance.server_port
     finally:
+        instance.stopping.set()
         instance.shutdown()
         instance.server_close()
         thread.join()
