@@ -1,0 +1,154 @@
+//! DOM, event and HTTP bindings for the browser target.
+
+import core::dict::Dict
+import core::option::Option
+import core::panic::panic
+
+pub import mod::fetch::{FetchError, FetchFuture, FetchHandler, FetchTask, Request, Response, fetch, fetch_async}
+import mod::fetch::complete_fetch
+pub import mod::tasks::{Task, spawn_task}
+import mod::tasks::poll_task
+
+extern fn encore_web_root() -> u32
+extern fn encore_web_element(tag: str) -> u32
+extern fn encore_web_append(parent: u32, child: u32) ->()
+extern fn encore_web_remove(element: u32) ->()
+extern fn encore_web_set_text(element: u32, value: str) ->()
+extern fn encore_web_set_attribute(element: u32, name: str, value: str) ->()
+extern fn encore_web_value(element: u32) -> str
+extern fn encore_web_listen(element: u32, event: u32, listener: u32) ->()
+extern fn encore_web_cancel(listener: u32) ->()
+
+pub struct Element {
+    id: u32
+}
+
+pub struct Listener {
+    id: u32
+}
+
+pub enum Event {
+    Click
+    Input
+    Submit
+}
+
+pub trait EventHandler {
+    fn handle(self: Self, element: Element) ->()
+}
+
+struct Subscription {
+    element: Element
+    handler: dyn EventHandler
+}
+
+struct Listeners {
+    next_id: u32
+    entries: Dict[u32, Subscription]
+}
+
+static LISTENERS: Listeners<H> = Listeners<H>{ 1_u32, Dict[u32, Subscription]::new() }
+
+pub fn root() -> Element {
+    unsafe {
+        ret Element { encore_web_root() }
+    }
+}
+
+pub fn element(tag: str) -> Element {
+    unsafe {
+        ret Element { encore_web_element(tag) }
+    }
+}
+
+impl for Element {
+    pub fn append(self: Self, child: Element) ->() {
+        unsafe {
+            encore_web_append(self.id, child.id)
+        }
+    }
+
+    pub fn remove(self: Self) ->() {
+        unsafe {
+            encore_web_remove(self.id)
+        }
+    }
+
+    pub fn set_text(self: Self, value: str) ->() {
+        unsafe {
+            encore_web_set_text(self.id, value)
+        }
+    }
+
+    pub fn set_attribute(self: Self, name: str, value: str) ->() {
+        unsafe {
+            encore_web_set_attribute(self.id, name, value)
+        }
+    }
+
+    pub fn value(self: Self) -> str {
+        unsafe {
+            ret encore_web_value(self.id)
+        }
+    }
+
+    pub fn on(self: Self, event: Event, handler: dyn EventHandler) -> Listener {
+        let kind = match event {
+            Event::Click => 0_u32
+            Event::Input => 1_u32
+            Event::Submit => 2_u32
+        }
+        let mut listeners = LISTENERS
+        let id = listeners.next_id
+        if id == 0xffffffff_u32 {
+            panic("web listener identifier limit reached")
+        }
+        listeners.next_id = id + 1_u32
+        let _previous = listeners.entries.insert(id, Subscription { self, handler })
+        unsafe {
+            encore_web_listen(self.id, kind, id)
+        }
+        ret Listener { id }
+    }
+}
+
+impl for Listener {
+    pub fn cancel(self: Self) ->() {
+        unsafe {
+            encore_web_cancel(self.id)
+        }
+        encore_web_forget(self.id)
+    }
+}
+
+// Exported for the loader's DOM and Fetch callbacks.
+fn encore_web_dispatch(id: u32, kind: u32) ->() {
+    match kind {
+        1_u32 => {
+            complete_fetch(id)
+        }
+        2_u32 => {
+            poll_task(id)
+        }
+        _ => {
+            dispatch_event(id)
+        }
+    }
+}
+
+fn dispatch_event(id: u32) ->() {
+    let listeners = LISTENERS
+    match listeners.entries.get(id) {
+        Option::Some(subscription) => {
+            subscription.handler.handle(subscription.element)
+        }
+        Option::None => {
+        }
+    }
+}
+
+// Release the Encore closure when the loader unregisters a DOM listener.
+fn encore_web_forget(id: u32) ->() {
+    let mut listeners = LISTENERS
+    let _removed = listeners.entries.remove(id)
+}

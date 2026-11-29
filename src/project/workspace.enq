@@ -13,14 +13,14 @@ import std::time::perf_counter_ms
 import std::vec::Vec
 
 import mod::failure::ProjectFailure
-import mod::manifest::{ProjectManifest, project_manifest_dependencies, project_manifest_feature_dependencies, project_manifest_name, project_manifest_resolve_features, read_project_manifest, try_project_manifest_resolve_features, try_read_project_manifest}
+import mod::manifest::{ProjectManifest, project_manifest_dependencies, project_manifest_feature_dependencies, project_manifest_name, project_manifest_resolve_features, project_manifest_target, read_project_manifest, try_project_manifest_resolve_features, try_read_project_manifest}
 import mod::plugin_codegen::{PluginSourceModule, plugin_adapter_sources}
 import mod::registry::{dependency_base_reference, dependency_requested_features, registry_package_checksum, resolve_cached_index_dependency, resolve_index_dependency, valid_dependency_name}
 import refrain::frontend::{AnalysisDatabase, DependencyEdge, DependencyGraph, Documentation, FrontendDiagnostic, FrontendDocument, Lexer, ModuleId, Parser, ProjectConstants, Statement, Token, qualified_source_paths}
 import refrain::frontend::analysis_database::prepare_cached_lightweight_module_with_project
 import refrain::frontend::safety::FunctionSafety
 import refrain::frontend::source_artifact::ParsedSourceArtifact
-import refrain::target::{TargetSpec, parse_target, target_is_host}
+import refrain::target::{TargetSpec, parse_target, target_is_browser, target_is_host}
 import refrain::target::kits::{target_kit_installed, target_platform_root}
 
 extern fn encore_strset_new() -> usize
@@ -1378,7 +1378,10 @@ fn try_resolve_dependency_root(dep_ref: str, base_root: Path, distribution_root:
         if owner_manifest.name != "std" && owner_manifest.name != "asyncio" {
             try_workspace_error("sys@platform is internal and may only be imported by SDK packages")?
         }
-        let target = selected_workspace_target()
+        let target = selected_workspace_target(lock_root)
+        if target_is_browser(target) {
+            try_workspace_error("sys@platform and its native APIs are unsupported for the browser target; use sys@web")?
+        }
         let root = try_system_platform_root(lock_root, target)?.resolve()
         ret Result[WorkspaceDependency, ProjectFailure]::Ok(WorkspaceDependency {
                 root, root, "sys@platform:" + target.triple
@@ -1392,6 +1395,9 @@ fn try_resolve_dependency_root(dep_ref: str, base_root: Path, distribution_root:
         }
     }
     if is_public_sdk_dependency(base_ref) {
+        if base_ref == "sys@web" && !target_is_browser(selected_workspace_target(lock_root)) {
+            try_workspace_error("sys@web requires the wasm32-unknown-unknown browser target")?
+        }
         let root = try_sdk_package_root(lock_root, base_ref)?
         ret Result[WorkspaceDependency, ProjectFailure]::Ok(WorkspaceDependency {
                 root, root, base_ref
@@ -1482,7 +1488,7 @@ fn try_resolve_dependency_root(dep_ref: str, base_root: Path, distribution_root:
         ,)
 }
 
-fn selected_workspace_target() -> TargetSpec {
+fn selected_workspace_target(root: Path) -> TargetSpec {
     let mut index = 2_usize
     while index + 1_usize < argc() {
         match argv(index) {
@@ -1502,7 +1508,14 @@ fn selected_workspace_target() -> TargetSpec {
         }
         index += 1_usize
     }
-    ret parse_target("")
+    match try_read_project_manifest(root) {
+        Result::Ok(manifest) => {
+            ret parse_target(project_manifest_target(manifest))
+        }
+        Result::Err(_) => {
+            ret parse_target("")
+        }
+    }
 }
 
 fn workspace_path_name_or(path: Path, fallback: str) -> str {
@@ -1643,7 +1656,9 @@ pub fn try_system_platform_root(base_root: Path, target: TargetSpec) -> Result[P
 }
 
 pub fn is_public_sdk_dependency(reference: str) -> bool {
-    ret reference == "sys@std" || reference == "sys@network" || reference == "sys@ipc" || reference == "sys@asyncio"
+    ret reference == "sys@std" || reference == "sys@network" || reference == "sys@ipc" ||
+    reference == "sys@asyncio" || reference == "sys@web" || reference == "sys@json" ||
+    reference == "sys@http_server" || reference == "sys@http"
 }
 
 /// Keep SDK modules on the same std package as an explicitly pinned application.

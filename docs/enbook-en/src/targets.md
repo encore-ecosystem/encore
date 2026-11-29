@@ -48,6 +48,35 @@ Native artifacts remain under `target/<profile>`. An explicit cross-target is
 written under `target/<triple>/<profile>` so artifacts for different devices
 cannot overwrite each other.
 
+## WebAssembly in the browser
+
+Set the browser target and add the DOM package in `encore.toml`.
+
+```toml
+[project]
+name = "my_site"
+version = "0.1.0"
+target = "wasm32-unknown-unknown"
+dependencies = ["sys@web"]
+```
+
+Install LLVM Clang with WebAssembly support, `llvm-ar` and LLD's `wasm-ld`.
+Encore finds `wasm-ld` next to the Clang link driver or on `PATH`. Run
+`encore build` to produce `target/wasm32-unknown-unknown/dev/site/`.
+An explicit `--target` overrides the manifest as usual.
+
+Define `fn main() -> u32` and build a DOM tree under `web::root()`. The
+browser runs event closures registered with `Element.on()`. Use
+`web/style.css` to style the page. The build supplies the HTML shell, the
+WebAssembly module and the JavaScript loader.
+
+Serve the `site/` directory over HTTP. Use `web::spawn_task` to schedule an
+async function and `await web::fetch_async(request)` to call an API.
+`sys@json` supports typed JSON on the native and browser targets. The
+[browser example](https://github.com/encore-ecosystem/encore/tree/trunk/examples/browser)
+serves the generated site with the native `sys@http_server` package and sends
+JSON to its HTTP API. The browser runtime is single-threaded.
+
 ## Toolchains
 
 The default driver is `clang`. Configure defaults for every target and then

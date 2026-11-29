@@ -34,7 +34,7 @@ import refrain::frontend::reflection::{ReflectionShape, calls_reflection_templat
 import refrain::frontend::semantic_slice::SemanticKeyIndex
 import refrain::frontend::translator_environment::*
 import refrain::frontend::translator_environment_codec::{decode_snapshot_TranslationEnvironmentArtifact, encode_snapshot_TranslationEnvironmentArtifact}
-import refrain::target::{TargetSpec, cfg_active_with_features, host_target}
+import refrain::target::{TargetSpec, cfg_active_with_features, host_target, target_is_browser}
 
 extern fn encore_text_sha256(value: str) -> str
 extern fn encore_strset_new() -> usize
@@ -3311,7 +3311,7 @@ fn ctx_add_function(ctx: mut TranslatorContext, source_name: str, name: str, ret
         name + "__overload_" + Debug::fmt(overload_index)
     }
     let is_member = last_scope_index(name) < name.len()
-    let mut emitted_name = if is_extern || name == "main" || name == "encore_plugin_entry_v1" || is_member {
+    let mut emitted_name = if is_extern || is_unmangled_entry(ctx, source_name, name) || is_member {
         local_name
     } else {
         module_symbol_prefix(ctx, source_name) + local_name
@@ -3543,11 +3543,18 @@ fn ctx_next_emitted_name(ctx: mut TranslatorContext, source_name: str, raw_name:
         name + "__overload_" + Debug::fmt(overload_index)
     }
     let is_member = last_scope_index(name) < name.len()
-    ret if name == "main" || name == "encore_plugin_entry_v1" || is_member {
+    ret if is_unmangled_entry(ctx, source_name, name) || is_member {
         local_name
     } else {
         module_symbol_prefix(ctx, source_name) + local_name
     }
+}
+
+fn is_unmangled_entry(ctx: mut TranslatorContext, source_name: str, name: str) -> bool {
+    ret name == "main" || name == "encore_plugin_entry_v1" ||
+    ((name == "encore_web_dispatch" || name == "encore_web_forget") &&
+        target_is_browser(ctx.target) &&
+        module_identity_for_source(ctx, source_name) == "web@lib.enq")
 }
 
 fn resolve_async_future_aliases(ctx: mut TranslatorContext, source_name: str, typ: str) -> str {
@@ -3950,6 +3957,11 @@ fn append_match_scope_exits(ctx: mut TranslatorContext, builder: LoweringBuilder
 
 fn ctx_type_needs_ownership(ctx: mut TranslatorContext, typ: str) -> bool {
     let value = canonical_type(typ)
+    // A pointer borrows its pointee, including tuple/dyn payloads. Test its
+    // representation before recognizing managed aggregate name prefixes.
+    if ends_with(value, "*") {
+        ret false
+    }
     if value == "str" {
         ret true
     }
@@ -3962,7 +3974,7 @@ fn ctx_type_needs_ownership(ctx: mut TranslatorContext, typ: str) -> bool {
     if ends_with(value, "<H>") || ends_with(value, "<S>") || ends_with(value, "&") {
         ret true
     }
-    if starts_with(value, "mut ") || ends_with(value, "*") {
+    if starts_with(value, "mut ") {
         ret false
     }
     if starts_with(value, "__array_") {
@@ -7974,9 +7986,15 @@ fn specialize_reflection_call(ctx: mut TranslatorContext, source_name: str, defi
             }
         }
     }
+    let nominal_method = starts_with(function_owner_name(name), "__encore_t")
     for template in ctx.reflection_templates {
-        if template.name != name || !function_visible_from(ctx, source_name,
-            template.item.source_name, template.name,) {
+        if template.name != name {
+            continue
+        }
+        // A specialized generic can dispatch through a public method on its
+        // concrete argument even if its source never imported that type.
+        if !(nominal_method && template.item.is_public) &&
+        !function_visible_from(ctx, source_name, template.item.source_name, template.name) {
             continue
         }
         if definition_source != "" && module_identity_for_source(ctx, template.item.source_name) !=
@@ -11407,6 +11425,10 @@ fn lower_call_expr(ctx: mut TranslatorContext, call: CallExpr, source_name: str,
 
 fn lower_spawn_expr(ctx: mut TranslatorContext, call: CallExpr, source_name: str, line: usize, column:
     usize, prefix: str, idx: usize,) -> LoweredExpr {
+    if target_is_browser(ctx.target) {
+        translation_error_at(source_name, line, column, "browser-thread",
+            "spawn is unavailable on the single-threaded browser target",)
+    }
     ret lower_invocation_expr(ctx, call, source_name, line, column, prefix, idx, true)
 }
 
@@ -12998,12 +13020,16 @@ fn lower_vec_literal_expr(ctx: mut TranslatorContext, vec_expr: ArrayLiteralExpr
     let initial = prefix + "_vec_initial_" + Debug::fmt(idx)
     let storage = prefix + "_vec_storage_" + Debug::fmt(idx)
     let out_name = prefix + "_vec_" + Debug::fmt(idx)
-    code = code.call((initial),(vec_type), "Vec::new[" +(item_type) + "]", Vec[Operand]::new(), false)
+    // Implicit Vec calls need the same reflective specialization as explicit
+    // calls, including nested vectors containing module-qualified types.
+    let constructor = context_method_target(ctx, vec_type, "new")
+    let push = context_method_target(ctx, vec_type, "push")
+    code = code.call((initial),(vec_type), constructor, Vec[Operand]::new(), false)
     code = code.stack_alloc((storage),(vec_type) + "*",(vec_type))
     code = store_transferred_value(ctx, code, initial, vec_type, storage)
     let mut push_index = 0_usize
     for value in values {
-        code = code.call((prefix) + "_vec_push_" +(Debug::fmt(idx)) + "_" +(Debug::fmt(push_index)), "()", "Vec::push[" +(item_type) + "]", vec![reference((storage)), reference((value))], false)
+        code = code.call((prefix) + "_vec_push_" +(Debug::fmt(idx)) + "_" +(Debug::fmt(push_index)), "()", push, vec![reference((storage)), reference((value))], false)
         push_index = push_index + 1_usize
     }
     code = code.load((out_name),(vec_type), reference((storage)))
@@ -15567,23 +15593,11 @@ fn translate_for_stmt(ctx: mut TranslatorContext, for_stmt: ForStmt, ret_type: s
     if borrowed_iterable && ctx_type_needs_ownership(ctx, iterable.typ) {
         builder = builder.retain(annotated((iterable.value),(iterable.typ)))
     }
-    let iter_generics = generic_args_from_path(iter_type)
-    let generic_suffix = if iter_generics.len() == 0_usize {
-        ""
+    if type_satisfies_trait_bound(ctx, ctx.active_generics, iterable.typ, "IntoIterator") {
+        let into_iter = context_method_target(ctx, iterable.typ, "into_iter")
+        builder = builder.call(iter_value_name, iter_type, into_iter, vec![reference(iterable.value)], false)
     } else {
-        "[" + join_strs(iter_generics, ", ") + "]"
-    }
-    let into_function = iterator_iter_function(ctx, iterable.typ)
-    if into_function == "" {
         iter_value_name = iterable.value
-    } else {
-        let source_generics = generic_args_from_path(iterable.typ)
-        let source_suffix = if source_generics.len() == 0_usize {
-            ""
-        } else {
-            "[" + join_strs(source_generics, ", ") + "]"
-        }
-        builder = builder.call((iter_value_name),(iter_type),(into_function) +(source_suffix), vec![reference((iterable.value))], false)
     }
     builder = builder.stack_alloc((iter_slot),(iter_type) + "*",(iter_type))
     builder = store_transferred_value(ctx, builder, iter_value_name, iter_type, iter_slot)
@@ -15596,7 +15610,8 @@ fn translate_for_stmt(ctx: mut TranslatorContext, for_stmt: ForStmt, ret_type: s
     builder = builder.label(body_label)
     let current_iter_name = iter_prefix + "_current"
     builder = builder.load((current_iter_name),(iter_type), reference((iter_slot)))
-    builder = builder.call((step_name),(step_type),(iterator_next_function(iter_type)) +(generic_suffix), vec![reference((current_iter_name))], false)
+    let next = context_method_target(ctx, iter_type, "next")
+    builder = builder.call(step_name, step_type, next, vec![reference(current_iter_name)], false)
     builder = builder.get_field((next_iter_name),(iter_type), reference((step_name)), "0")
     // next consumes the old iterator and returns (iterator, option). Transfer
     // only its first field here: dropping the tuple would invalidate option.
@@ -15727,17 +15742,6 @@ fn iterator_item_type(ctx: mut TranslatorContext, iter_type: str, source_name: s
     translation_error_at(source_name, line, column, "invalid-iterator",
         "Iterator::next must return (Self, Option[Item]), got '" + step + "'",)
     ret "void"
-}
-
-fn iterator_iter_function(ctx: mut TranslatorContext, iterable_type: str) -> str {
-    if type_satisfies_trait_bound(ctx, ctx.active_generics, iterable_type, "IntoIterator") {
-        ret method_owner_name(iterable_type) + "::into_iter"
-    }
-    ret ""
-}
-
-fn iterator_next_function(iter_type: str) -> str {
-    ret method_owner_name(iter_type) + "::next"
 }
 
 fn translate_params(fn_item: FunctionItem) -> str {
@@ -19465,4 +19469,21 @@ fn generator_type_contains_stack(ctx: mut TranslatorContext, typ: str, seen: Vec
         }
     }
     ret false
+}
+
+#attr(test)
+fn translator_ownership_raw_tuple_pointer_contract() -> bool {
+    let mut ctx = collect_context_with_abi(Vec[Statement]::new(), Vec[TranslationModule]::new(),
+        host_target(), Vec[str]::new(), false,)
+    let mut correct = true
+    for pointer in vec!["__tuple_2[str,str]*", "dyn Sample*", "Widget*"] {
+        if ctx_type_needs_ownership(ctx, pointer) {
+            correct = false
+        }
+    }
+    correct = correct && ctx_type_needs_ownership(ctx, "__tuple_2[str,str]") &&
+    ctx_type_needs_ownership(ctx, "dyn Sample") && ctx_type_needs_ownership(ctx, "str") &&
+    ctx_type_needs_ownership(ctx, "mut Widget<H>")
+    free_translation_indexes(ctx)
+    ret correct
 }

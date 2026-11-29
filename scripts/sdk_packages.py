@@ -18,11 +18,11 @@ PACKAGES = (
     "core", "platform", "std", "rich", "serialize", "json", "binary", "log",
     "profile", "ehir-core", "ehir", "ehir-llvm-backend", "toml",
     "llvm", "argparse", "secret-store",
-    "network", "ipc", "asyncio", "ehir-interpret", "ehir-dbg",
+    "network", "http", "ipc", "asyncio", "ehir-interpret", "ehir-dbg", "web", "http_server",
 )
 EHIR_TOOLS = frozenset(("ehir-interpret", "ehir-dbg"))
 BYTECODE_PACKAGES = frozenset(("ehir", "ehir-core", "ehir-llvm-backend")) | EHIR_TOOLS
-IN_TREE_PACKAGES = frozenset(("network", "ipc", "asyncio")) | EHIR_TOOLS
+IN_TREE_PACKAGES = frozenset(("network", "http", "ipc", "asyncio", "web", "http_server")) | EHIR_TOOLS
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -134,6 +134,9 @@ def sdk_manifest(root: Path, ref: str = "HEAD", verify_checkout: bool = False,
     version = tomllib.loads(git(root, "show", f"{ref}:encore.toml").decode("utf-8"))["project"]["version"]
     if tuple(map(int, version.split("."))) < (0, 1, 18):
         packages = tuple(folder for folder in packages if folder not in EHIR_TOOLS)
+    packages = tuple(folder for folder in packages
+                     if folder not in ("http", "web", "http_server")
+                     or git(root, "ls-tree", "--name-only", ref, "--", f"packages/{folder}"))
     rows = []
     for folder in packages:
         path = package_path(root, ref, folder)
@@ -181,8 +184,14 @@ def working_tree_files(root: Path) -> list[str]:
     """Include edited and untracked inputs inside submodules for benchmarks."""
     names = os.fsdecode(git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")).split("\0")
     out = {name for name in names if name and (root / name).is_file()}
-    for path, commit in links(root, "HEAD").items():
-        child = repository_for_link(root, path, commit)
+    for entry in git(root, "ls-files", "--stage", "-z").split(b"\0"):
+        if not entry:
+            continue
+        metadata, path = entry.split(b"\t", 1)
+        mode, commit, stage = metadata.split()
+        if mode != b"160000" or stage != b"0":
+            continue
+        child = repository_for_link(root, os.fsdecode(path), commit.decode("ascii"))
         prefix = child.relative_to(root).as_posix()
         out.update(f"{prefix}/{name}" for name in working_tree_files(child))
     return sorted(out)

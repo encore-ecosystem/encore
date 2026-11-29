@@ -1,0 +1,97 @@
+//! Cooperative browser tasks scheduled by the JavaScript event loop.
+
+import core::dict::Dict
+import core::future::{Future, Poll, context}
+import core::option::Option
+import core::panic::panic
+
+extern fn encore_web_task_start(id: u32) ->()
+extern fn encore_web_task_stop(id: u32) ->()
+
+trait Runnable {
+    fn step(self: Self, token: usize) -> bool
+}
+
+struct TaskState[F] {
+    future: Option[F]
+}
+
+struct TaskRunner[F] {
+    state: TaskState[F]<H>
+}
+
+impl[F: Future[()]] Runnable for TaskRunner[F] {
+    fn step(self: Self, token: usize) -> bool {
+        let mut current = self.state
+        match current.future {
+            Option::Some(value) => {
+                current.future = Option[F]::None
+                match value.poll(context(token)) {
+                    Poll::Ready(_) => {
+                        ret false
+                    }
+                    Poll::Pending(next) => {
+                        current.future = Option[F]::Some(next)
+                        ret true
+                    }
+                }
+            }
+            Option::None => {
+                ret false
+            }
+        }
+    }
+}
+
+pub struct Task {
+    id: u32
+}
+
+struct Tasks {
+    next_id: u32
+    active: Dict[u32, dyn Runnable]
+}
+
+static TASKS: Tasks<H> = Tasks<H>{ 1_u32, Dict[u32, dyn Runnable]::new() }
+
+/// Schedules a unit-returning future on the browser event loop.
+pub fn spawn_task[F: Future[()]](future: F) -> Task {
+    let state = TaskState[F]<H> { Option[F]::Some(future) }
+    let runnable = TaskRunner[F] { state } as dyn Runnable
+    let mut tasks = TASKS
+    let id = tasks.next_id
+    if id == 0xffffffff_u32 {
+        panic("browser task identifier limit reached")
+    }
+    tasks.next_id = id + 1_u32
+    let _previous = tasks.active.insert(id, runnable)
+    unsafe {
+        encore_web_task_start(id)
+    }
+    ret Task { id }
+}
+
+impl for Task {
+    /// Retires the task and aborts its pending Fetch requests.
+    pub fn cancel(self: Self) ->() {
+        let mut tasks = TASKS
+        let _task = tasks.active.remove(self.id)
+        unsafe {
+            encore_web_task_stop(self.id)
+        }
+    }
+}
+
+pub fn poll_task(id: u32) ->() {
+    let tasks = TASKS
+    match tasks.active.get(id) {
+        Option::Some(runnable) => {
+            if !runnable.step(id as usize) {
+                let task = Task { id }
+                task.cancel()
+            }
+        }
+        Option::None => {
+        }
+    }
+}

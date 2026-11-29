@@ -61,6 +61,19 @@ class SdkPackagesTests(unittest.TestCase):
     def manifest(self, verify=False):
         return sdk.sdk_manifest(self.root, self.parent, verify, packages=("core",))
 
+    def test_browser_package_and_loader_export(self):
+        packages = ("core", "web")
+        self.assertEqual(sdk.sdk_manifest(self.root, self.parent, packages=packages), self.manifest())
+        self.write(self.root, "packages/web/encore.toml", b'[project]\nname="web"\nversion="0.1.0"\n')
+        loader = b"export const loader = true;\n"
+        self.write(self.root, "packages/web/browser/encore-web.js", loader)
+        self.commit(self.root)
+        manifest = sdk.sdk_manifest(self.root, packages=packages, verify_checkout=True)
+        self.assertEqual(manifest["packages"][1]["path"], "packages/web")
+        destination = self.directory / "web-sdk"
+        sdk.export_package(self.root, "HEAD", "web", destination)
+        self.assertEqual((destination / "browser/encore-web.js").read_bytes(), loader)
+
     def test_parent_archive_expands_sdk_sources_and_native_inputs(self):
         destination = self.directory / "snapshot"
         sdk.export_tree(self.root, self.parent, destination)
@@ -148,6 +161,12 @@ class SdkPackagesTests(unittest.TestCase):
         self.write(self.root, "packages/ipc/src/lib.enq", b"// Dirty IPC source\n")
         with self.assertRaisesRegex(ValueError, "tracked changes: packages/ipc"):
             sdk.sdk_manifest(self.root, packages=packages, verify_checkout=True)
+
+    def test_legacy_seed_manifest_does_not_require_standalone_http(self):
+        self.write(self.root, "encore.toml", b'[project]\nname="compiler"\nversion="0.1.17"\n')
+        self.commit(self.root)
+        manifest = sdk.sdk_manifest(self.root, packages=("core", "http"), verify_checkout=True)
+        self.assertEqual([row["path"] for row in manifest["packages"]], ["packages/core"])
 
     def test_nested_gitlinks_are_expanded_at_their_own_pins(self):
         nested = self.directory / "native helper"
